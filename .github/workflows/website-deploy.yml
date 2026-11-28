@@ -2,14 +2,16 @@
 # Each repo calls it twice: deploy-staging.yml on every merge to main, and release.yml, run by
 # hand from main (Actions > Release to production > Run workflow).
 #
-# Scoped releases read the deploy token from the named GitHub environment.
-# Existing callers pass `secrets: inherit`, and this job names the GitHub environment
-# (staging or production). GitHub then reads CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from
-# the caller repo's environment first, and from its repository secrets only when the environment
-# has none: "If you include the environment keyword in the reusable workflow at the job level,
-# the environment secret will be used, and not the secret passed from the caller workflow"
-# (https://docs.github.com/en/actions/sharing-automations/reusing-workflows). Each environment
-# admits only main, so a branch can never reach the token.
+# A plain deploy reads CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID from the caller's GitHub
+# environment (staging or production), which admits only main.
+#
+# A scoped release (UltraOffice, Unio Software) keeps no token in GitHub. Its build job runs the
+# site's install and build with no id-token permission and uploads only the build output. Its
+# release job checks out GITHUB_SHA again, takes only that output from the build, and runs
+# .github/release/site-release.mjs from this repository at the workflow's own commit. That job
+# signs in to Google through workload identity as the Worker's service account and reads the
+# Worker's deploy token from Secret Manager. Google admits only the site's own release workflow
+# on main, inside this workflow on main, and for production only Steve's first attempt.
 #
 # Before it deploys, "Check deploy target" resolves the Worker name and account id the way
 # wrangler will, and stops unless they are the ones the caller named.
@@ -58,9 +60,13 @@ on:
         description: Shell commands that build the site for this environment. CLOUDFLARE_ENV is set to wrangler-env.
         type: string
         required: true
+      build-output:
+        description: The directory the build writes, the only thing a scoped release takes from the build job.
+        type: string
+        default: dist
 
       scoped-site-release:
-        description: Use the per-Worker token and verify the reviewed release target.
+        description: Build and release in separate jobs, with the Worker's deploy token read through Google workload identity.
         type: boolean
         default: false
       reviewed-commit:
@@ -71,7 +77,7 @@ on:
 jobs:
   deploy:
     name: deploy
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.scoped-site-release
     # Pinned, so a new ubuntu-latest image cannot break builds unannounced (Playwright 1.56 refuses 26.04).
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -144,8 +150,88 @@ jobs:
         env:
           EXPECTED_WORKER: ${{ inputs.worker-name }}
           EXPECTED_ACCOUNT: ${{ inputs.account-id }}
+      - name: Deploy
+        run: |
+          # An unset secret arrives as an empty string; wrangler then uses wrangler.jsonc's account_id.
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
+          # A build plugin's config already holds the env, so --env is left off.
+          if [ -n "$WRANGLER_ENV" ] && [ ! -f .wrangler/deploy/config.json ]; then
+            set -- --env "$WRANGLER_ENV"
+          fi
+          $WRANGLER deploy "$@" --message "$GITHUB_SHA"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  # A scoped release, part 1: the site's own install and build, with no id-token permission, so
+  # nothing the site runs can ask GitHub for an OIDC token. Only the build output leaves this job.
+  build:
+    name: build
+    if: github.ref == 'refs/heads/main' && inputs.scoped-site-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      PACKAGE_MANAGER: ${{ inputs.package-manager }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ inputs.node-version-file }}
+          node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+          cache: ${{ inputs.package-manager != 'none' && inputs.package-manager || '' }}
+      - if: inputs.ruby-version != ''
+        uses: ruby/setup-ruby@20eb24b0d509e2b9ed9b6d42ddfeb992915e0564 # v1.341.0
+        with:
+          ruby-version: ${{ inputs.ruby-version }}
+      - name: Install dependencies
+        run: |
+          case "$PACKAGE_MANAGER" in
+            npm) npm ci ;;
+            none) ;;
+            *) echo "::error::package-manager must be npm or none"; exit 1 ;;
+          esac
+      - name: Build
+        run: ${{ inputs.build-command }}
+        env:
+          CLOUDFLARE_ENV: ${{ inputs.wrangler-env }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-build
+          path: ${{ inputs.build-output }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # A scoped release, part 2: reviewed code only. It reads the Wrangler config, release settings
+  # and Worker source from a fresh checkout of GITHUB_SHA, and runs the release script from this
+  # repository at this workflow's own commit.
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.url }}
+    # One release at a time per environment; a running release is never cancelled.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      RELEASE_STAGE: ${{ inputs.environment }}
+      EXPECTED_WORKER: ${{ inputs.worker-name }}
+      EXPECTED_ACCOUNT: ${{ inputs.account-id }}
+      RELEASE_URL: ${{ inputs.url }}
+      RELEASE_SCRIPT: ${{ github.workspace }}/release-tools/.github/release/site-release.mjs
+    steps:
       - name: Authorize scoped release
-        if: inputs.scoped-site-release
         env:
           TARGET_ENVIRONMENT: ${{ inputs.environment }}
           REVIEWED_COMMIT: ${{ inputs.reviewed-commit }}
@@ -174,7 +260,7 @@ jobs:
           while IFS= read -r run; do
             [[ -n "$run" ]] || continue
             verified=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
-              --jq '.jobs[] | select(.name == "deploy / deploy" and .conclusion == "success") |
+              --jq '.jobs[] | select(.name == "deploy / release" and .conclusion == "success") |
                 select(any(.steps[]; .name == "Upload, activate and verify the scoped Worker version" and .conclusion == "success")) |
                 select(any(.steps[]; .name == "Verify staging Access and assets" and .conclusion == "success")) | .id')
             if [[ -n "$verified" ]]; then
@@ -183,48 +269,53 @@ jobs:
           done <<< "$runs"
           echo '::error::This commit needs a successful scoped staging deployment and Access smoke check.'
           exit 1
-      - name: Authenticate for the Worker release lock
-        if: inputs.scoped-site-release
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: site
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: myunio/.github
+          ref: ${{ job.workflow_sha }}
+          path: release-tools
+          persist-credentials: false
+      - name: Check the build output path
+        env:
+          BUILD_OUTPUT: ${{ inputs.build-output }}
+        run: |
+          # The artifact may fill only a directory the checkout does not already have.
+          if [[ ! "$BUILD_OUTPUT" =~ ^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$ || -e "site/$BUILD_OUTPUT" ]]; then
+            echo "::error::build-output must be a new relative directory, not a committed one."
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site-build
+          path: site/${{ inputs.build-output }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ inputs.node-version-file != '' && format('site/{0}', inputs.node-version-file) || '' }}
+          node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+      - name: Authenticate as the Worker's release account
         id: release-auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: projects/1007131226373/locations/global/workloadIdentityPools/github-tofu/providers/release-${{ inputs.worker-name }}
+          workload_identity_provider: projects/1007131226373/locations/global/workloadIdentityPools/github-tofu/providers/${{ inputs.worker-name }}
           service_account: ${{ inputs.worker-name }}@opentofu-state-unio.iam.gserviceaccount.com
           token_format: access_token
           create_credentials_file: false
           export_environment_variables: false
       - name: Upload, activate and verify the scoped Worker version
         id: scoped-deploy
-        if: inputs.scoped-site-release
-        uses: myunio/.github/.github/actions/scoped-site-release@4d6e1a16e94593aa798c6571a01cbd3c3e4afd02
+        working-directory: site
         env:
           RELEASE_OPERATION: deploy
-          RELEASE_STAGE: ${{ inputs.environment }}
-          EXPECTED_WORKER: ${{ inputs.worker-name }}
-          EXPECTED_ACCOUNT: ${{ inputs.account-id }}
-          RELEASE_URL: ${{ inputs.url }}
           GOOGLE_TOKEN: ${{ steps.release-auth.outputs.access_token }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node "$RELEASE_SCRIPT"
       - name: Verify staging Access and assets
-        if: inputs.scoped-site-release && inputs.environment == 'staging' && steps.scoped-deploy.outputs.verify_hostname == 'true'
-        uses: myunio/.github/.github/actions/scoped-site-release@4d6e1a16e94593aa798c6571a01cbd3c3e4afd02
+        if: inputs.environment == 'staging' && steps.scoped-deploy.outputs.verify_hostname == 'true'
+        working-directory: site
         env:
           RELEASE_OPERATION: smoke
-          RELEASE_STAGE: staging
-          EXPECTED_WORKER: ${{ inputs.worker-name }}
-          EXPECTED_ACCOUNT: ${{ inputs.account-id }}
-          RELEASE_URL: ${{ inputs.url }}
-          GOOGLE_TOKEN: ${{ steps.release-auth.outputs.access_token }}
-      - name: Deploy
-        if: '!inputs.scoped-site-release'
-        run: |
-          # An unset secret arrives as an empty string; wrangler then uses wrangler.jsonc's account_id.
-          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || unset CLOUDFLARE_ACCOUNT_ID
-          # A build plugin's config already holds the env, so --env is left off.
-          if [ -n "$WRANGLER_ENV" ] && [ ! -f .wrangler/deploy/config.json ]; then
-            set -- --env "$WRANGLER_ENV"
-          fi
-          $WRANGLER deploy "$@" --message "$GITHUB_SHA"
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node "$RELEASE_SCRIPT"

@@ -44,28 +44,28 @@ must reach.
 
 ## Scoped Unio releases
 
-UltraOffice and Unio Software opt into the scoped path. Their protected
-GitHub environments supply the per-Worker deploy token. The shared job
-reads the public account, Worker and KV IDs from reviewed config. It
-checks the Worker identity and public URL settings, uploads a version,
-checks its KV binding and activates that exact version. The Google
-Cloud Storage lock serializes the release with OpenTofu binding writes.
+UltraOffice and Unio Software set `scoped-site-release: true`. Their runs keep no Cloudflare token
+in GitHub. The design is in unio-infra's
+[site credential design](https://github.com/myunio/unio-infra/blob/main/docs/sites-deploy-tokens.md).
 
-A staging release starts on a push to main. The bootstrap release may
-run before the hostname is attached. After attachment, the reviewed
-site config enables the hostname checks. They verify the Unio Access
-challenge on the homepage, stylesheet and form endpoint. UltraOffice
-also checks the inbound service token using the two pinned Secret
-Manager versions. Production requires Steve to dispatch the current main
-commit on the first attempt. GitHub must show both the scoped deploy step
-and the hostname smoke step succeeded in that commit's staging job.
-
-### First release from a Worker shell
-
-Before attaching any site hostname, prove the pinned Wrangler upload and
-activation on a disposable Worker shell made the same way as the site
-Workers. Use a token limited to that shell with Individual Workers Editor.
-Keep both public URL settings off. Record the version ID, the active version
-readback and the two URL settings before and after. If the first upload needs
-a seed, stop the hostname handoff until a reviewed OpenTofu change can seed
-the shell. Keep the release token scoped to one Worker and repeat the trial.
+- The **build** job checks out the site, runs its install and build command with no `id-token`
+  permission, and uploads only `build-output` (default `dist`).
+- The **release** job checks out `GITHUB_SHA` again into `site/`, and this repository at the
+  workflow's own commit (`job.workflow_sha`) into `release-tools/`. It downloads the build output
+  into `site/`, refusing a directory the checkout already has. It then runs
+  `.github/release/site-release.mjs`, which:
+  - checks the Wrangler config: the caller's Worker and account, `workers_dev`, `preview_urls`
+    and every `observability` setting off, no `build`, `routes` or KV namespaces;
+  - installs Wrangler 4.164.0 under `RUNNER_TEMP` with an empty npm user config;
+  - reads the Worker's deploy token, `<worker>-deploy-token` in `opentofu-state-unio`, through
+    Google workload identity as `<worker>@opentofu-state-unio.iam.gserviceaccount.com` (provider
+    `<worker>` in pool `github-tofu`);
+  - uploads one version with `wrangler versions upload --secrets-file`, which sets a new
+    `FORM_LIMIT_KEY`, checks its `FORM_LIMITS` binding, and deploys that version at 100%.
+- Google gives the token only to the site's own staging or release workflow on main, run inside
+  this workflow on main. Production also needs Steve's `workflow_dispatch`, first attempt.
+- On staging, once `.github/site-release.json` sets `verifyHostname`, the release checks that `/`,
+  `/site.css` and `/api/lead/` on each staging URL redirect to the Unio Access login. The staging
+  URLs are in the script's `SITES` map, so a site cannot change them.
+- Production also needs Steve to dispatch the tip of main whose staging release and staging check
+  both passed.
