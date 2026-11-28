@@ -44,28 +44,47 @@ must reach.
 
 ## Scoped Unio releases
 
-UltraOffice and Unio Software opt into the scoped path. Their protected
-GitHub environments supply the per-Worker deploy token. The shared job
-reads the public account, Worker and KV IDs from reviewed config. It
-checks the Worker identity and public URL settings, uploads a version,
-checks its KV binding and activates that exact version. The Google
-Cloud Storage lock serializes the release with OpenTofu binding writes.
+UltraOffice and Unio Software set `scoped-site-release: true`. Their runs keep no Cloudflare token
+in GitHub. The design is in unio-infra's
+[site credential design](https://github.com/myunio/unio-infra/blob/main/docs/sites-deploy-tokens.md).
 
-A staging release starts on a push to main. The bootstrap release may
-run before the hostname is attached. After attachment, the reviewed
-site config enables the hostname checks. They verify the Unio Access
-challenge on the homepage, stylesheet and form endpoint. UltraOffice
-also checks the inbound service token using the two pinned Secret
-Manager versions. Production requires Steve to dispatch the current main
-commit on the first attempt. GitHub must show both the scoped deploy step
-and the hostname smoke step succeeded in that commit's staging job.
-
-### First release from a Worker shell
-
-Before attaching any site hostname, prove the pinned Wrangler upload and
-activation on a disposable Worker shell made the same way as the site
-Workers. Use a token limited to that shell with Individual Workers Editor.
-Keep both public URL settings off. Record the version ID, the active version
-readback and the two URL settings before and after. If the first upload needs
-a seed, stop the hostname handoff until a reviewed OpenTofu change can seed
-the shell. Keep the release token scoped to one Worker and repeat the trial.
+- The **build** job checks out the site, runs its install and build command with no `id-token`
+  permission, and uploads only `build-output` (default `dist`).
+- The **bundle** job, also with no `id-token` and no secrets, checks out `GITHUB_SHA` again and
+  bundles the Worker with Wrangler. Bundling can read any file an import names, even
+  `/proc/self/environ`, so it runs only where nothing secret exists. That empty environment is the
+  protection: the child process gets only `PATH` and an empty home. A bundle with any module
+  beside `index.js` is refused, but that check is a backstop, since esbuild inlines some imports
+  (`with { type: "text" }`) into `index.js` itself. The job installs no site dependencies, so a
+  Worker that imports npm packages cannot release. The job passes
+  `index.js`'s sha256 and the artifact's ID as job outputs; the release job downloads by that ID
+  and refuses a bundle with any other hash.
+- The **release** job checks out `GITHUB_SHA` again into `site/`, and this repository at the
+  workflow's own commit (`job.workflow_sha`), refusing an empty SHA, into `release-tools/`. It
+  downloads the bundle into `RUNNER_TEMP`. It downloads the build output into a new top-level
+  directory of `site/`, refusing a name the checkout already has, even as a symlink. It then runs
+  `.github/release/site-release.mjs`, which:
+  - checks the Wrangler config: only the keys these sites use (no module rules, blobs, aliases,
+    other Workers' bindings, tail consumers or Logpush), the caller's Worker and account,
+    `workers_dev`, `preview_urls` and every `observability` setting off, assets exactly
+    `./<build-output>`, and `main` a reviewed file outside it. It refuses committed symlinks;
+  - installs Wrangler 4.164.0 and its whole dependency tree with `npm ci` from
+    `.github/release/package-lock.json`, under `RUNNER_TEMP`, with an empty npm user config and no
+    install scripts;
+  - reads the Worker's deploy token, `<worker>-deploy-token` in `opentofu-state-unio`, through
+    Google workload identity as `<worker>@opentofu-state-unio.iam.gserviceaccount.com` (provider
+    `<worker>` in pool `github-tofu`);
+  - uploads one version with `wrangler versions upload --no-bundle --secrets-file`: the bundle job's
+    `index.js` as it is, so the process holding the token resolves no import. Wrangler runs from a
+    work folder under `RUNNER_TEMP` that holds its config, with the assets named by absolute path,
+    so neither it nor esbuild reads the site's `tsconfig.json` or `package.json`. It sets a new
+    `FORM_LIMIT_KEY`, checks its `FORM_LIMITS` binding, and deploys that version at 100%.
+- Google gives the token only to the site's own staging or release workflow on main, run inside
+  this workflow on main. Google cannot tell one job from another, so only the release job may ask
+  for an OIDC token: `build` and the plain `deploy` job grant `contents: read` alone, and `deploy`
+  refuses a scoped Worker's name. Production also needs Steve's `workflow_dispatch`, first attempt.
+- On staging, once `.github/site-release.json` sets `verifyHostname`, the release checks that `/`,
+  `/site.css` and `/api/lead/` on each staging URL redirect to the Unio Access login. The staging
+  URLs are in the script's `SITES` map, so a site cannot change them.
+- Production also needs Steve to dispatch the tip of main whose staging release and staging check
+  both passed.

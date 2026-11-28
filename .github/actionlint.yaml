@@ -1,0 +1,6 @@
+paths:
+  .github/workflows/website-deploy.yml:
+    ignore:
+      # GitHub added job.workflow_sha in September 2026; actionlint 1.7.12 predates it.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+      - 'property "workflow_sha" is not defined in object type'

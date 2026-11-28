@@ -1,0 +1,8 @@
+{
+  "name": "site-release-tools",
+  "private": true,
+  "description": "Wrangler for site-release.mjs, installed with npm ci from the committed lockfile.",
+  "dependencies": {
+    "wrangler": "4.164.0"
+  }
+}
