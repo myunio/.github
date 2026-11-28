@@ -5,8 +5,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, normalize } from "node:path";
 
 const ACCOUNT = "288ed9ea6daf5bd29702d1b90b49cd6b";
 const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
@@ -16,6 +16,21 @@ const WRANGLER = "wrangler@4.164.0";
 const VERSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const HEX_ID = /^[0-9a-f]{32}$/;
 const AUDIENCE = /^[0-9a-f]{64}$/;
+// Wrangler holds the deploy token while it reads every file the config names, so the config may
+// use only the keys these sites need. Module rules, blobs, aliases, extra modules, bindings to
+// other Workers, tail consumers and Logpush are all refused. A new key needs a review here.
+const ALLOWED_KEYS = {
+  top: ["name", "compatibility_date", "account_id", "main", "assets", "vars", "observability", "workers_dev", "preview_urls", "env"],
+  env: ["staging"],
+  staging: ["name", "vars", "assets", "workers_dev", "preview_urls"],
+  assets: ["directory", "binding", "html_handling", "run_worker_first"],
+  observability: ["enabled"],
+};
+function onlyKeys(object, kind) {
+  assert.ok(object && typeof object === "object" && !Array.isArray(object), `wrangler.jsonc ${kind} must be an object.`);
+  const extra = Object.keys(object).filter((key) => !ALLOWED_KEYS[kind].includes(key));
+  assert.deepEqual(extra, [], `wrangler.jsonc ${kind} uses keys the release does not allow: ${extra.join(", ")}.`);
+}
 // Staging URLs live here, not in the site repository, so a site cannot point the
 // production gate's smoke check at another host behind Access. The first is the release URL.
 const SITES = {
@@ -41,6 +56,11 @@ assert.equal(env.EXPECTED_WORKER, workerName);
 assert.equal(env.EXPECTED_ACCOUNT, ACCOUNT);
 assert.equal(env.RELEASE_URL, stage === "staging" ? site.staging[0] : site.production);
 
+// No committed symlink, so every path the config names is a real file in the reviewed checkout.
+const symlinks = execFileSync("git", ["ls-files", "-s", "-z"], { encoding: "utf8" }).split("\0")
+  .filter((entry) => entry.startsWith("120000 ")).map((entry) => entry.split("\t")[1]);
+assert.deepEqual(symlinks, [], `The repository has committed symlinks: ${symlinks.join(", ")}.`);
+
 const settings = JSON.parse(readFileSync(".github/site-release.json", "utf8"));
 assert.equal(settings.accountId, ACCOUNT);
 const target = settings[stage];
@@ -55,7 +75,12 @@ if (stage === "production") {
 const source = JSON.parse(readFileSync("wrangler.jsonc", "utf8")
   .replace(/("(?:\\.|[^"\\])*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (match, quoted) => quoted ?? "")
   .replace(/,(\s*[}\]])/g, "$1"));
-const { env: stageConfigs, ...base } = source;
+onlyKeys(source, "top");
+if (source.env !== undefined) onlyKeys(source.env, "env");
+if (source.env?.staging !== undefined) onlyKeys(source.env.staging, "staging");
+for (const assets of [source.assets, source.env?.staging?.assets]) if (assets !== undefined) onlyKeys(assets, "assets");
+if (source.observability !== undefined) onlyKeys(source.observability, "observability");
+const { env: stageConfigs = {}, ...base } = source;
 const config = { ...base, ...(stage === "staging" ? stageConfigs.staging : {}) };
 assert.equal(config.account_id, ACCOUNT);
 assert.equal(config.name, workerName);
@@ -69,6 +94,13 @@ assert.ok(!("build" in config), "Wrangler would run the build command while hold
 assert.ok(!config.routes && !config.route, "Hostnames are managed by OpenTofu.");
 assert.ok(!config.kv_namespaces, "The release file owns the FORM_LIMITS namespace ID.");
 assert.ok(!existsSync(".wrangler/deploy/config.json"), "A generated Wrangler config would override the review.");
+// Assets come only from the build job's output, and the Worker's code only from the reviewed checkout.
+const buildOutput = env.BUILD_OUTPUT;
+assert.ok(/^[A-Za-z0-9_-]+$/.test(buildOutput) && buildOutput !== "node_modules", "Invalid build output directory.");
+assert.equal(config.assets?.directory, `./${buildOutput}`, "Assets must be the build output directory.");
+const main = normalize(String(config.main));
+assert.ok(!isAbsolute(main) && !main.startsWith("..") && !main.startsWith(`${buildOutput}/`) && !main.startsWith("node_modules/"),
+  "The Worker's main module must be a reviewed file outside the build output.");
 assert.equal(config.vars.OUTPORT_URL, stage === "staging" ? "https://staging.outport.app" : "https://outport.app");
 if (stage === "staging") {
   assert.equal(config.assets.run_worker_first, true, "Staging assets must pass through the Access check.");
@@ -130,7 +162,8 @@ function installWrangler(work) {
   const dir = join(work, "wrangler");
   const npmrc = join(work, "npmrc");
   writeFileSync(npmrc, "", { flag: "wx" });
-  execFileSync("npm", ["install", "--prefix", dir, "--no-audit", "--no-fund", WRANGLER], {
+  // No install scripts: they would run on the runner that later holds the deploy token.
+  execFileSync("npm", ["install", "--prefix", dir, "--no-audit", "--no-fund", "--ignore-scripts", WRANGLER], {
     cwd: work,
     env: { ...cleanEnv(), NPM_CONFIG_USERCONFIG: npmrc },
     stdio: "inherit",
@@ -161,10 +194,16 @@ async function release() {
   writeFileSync(configPath, JSON.stringify(config), { flag: "wx" });
   // A new form-limit key on every release, kept nowhere else. Secrets left out of this
   // file carry over from the previous version.
+  const formLimitKey = randomBytes(32).toString("hex");
+  console.log(`::add-mask::${formLimitKey}`);
   const secrets = join(work, "secrets.json");
-  writeFileSync(secrets, JSON.stringify({ FORM_LIMIT_KEY: randomBytes(32).toString("hex") }), { flag: "wx", mode: 0o600 });
   const output = join(work, "output.ndjson");
-  wrangler(["versions", "upload", "--config", configPath, "--secrets-file", secrets, "--message", env.GITHUB_SHA], output);
+  try {
+    writeFileSync(secrets, JSON.stringify({ FORM_LIMIT_KEY: formLimitKey }), { flag: "wx", mode: 0o600 });
+    wrangler(["versions", "upload", "--config", configPath, "--secrets-file", secrets, "--message", env.GITHUB_SHA], output);
+  } finally {
+    rmSync(secrets, { force: true });
+  }
   const uploads = readFileSync(output, "utf8").trim().split("\n").map((line) => JSON.parse(line))
     .filter(({ type }) => type === "version-upload");
   assert.equal(uploads.length, 1, "Expected one uploaded Worker version.");

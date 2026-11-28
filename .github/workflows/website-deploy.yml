@@ -81,6 +81,10 @@ jobs:
     # Pinned, so a new ubuntu-latest image cannot break builds unannounced (Playwright 1.56 refuses 26.04).
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # No id-token, whatever the caller grants: this job runs the site's install and build, and its
+    # OIDC token would meet a release account's provider condition.
+    permissions:
+      contents: read
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.url }}
@@ -92,6 +96,15 @@ jobs:
       PACKAGE_MANAGER: ${{ inputs.package-manager }}
       WRANGLER_ENV: ${{ inputs.wrangler-env }}
     steps:
+      - name: Refuse a scoped Worker
+        env:
+          EXPECTED_WORKER: ${{ inputs.worker-name }}
+        run: |
+          # Scoped Workers release only through the build and release jobs below.
+          if [[ "$EXPECTED_WORKER" =~ ^(ultraoffice|unio-software)- ]]; then
+            echo "::error::$EXPECTED_WORKER releases only with scoped-site-release: true."
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -230,6 +243,7 @@ jobs:
       EXPECTED_ACCOUNT: ${{ inputs.account-id }}
       RELEASE_URL: ${{ inputs.url }}
       RELEASE_SCRIPT: ${{ github.workspace }}/release-tools/.github/release/site-release.mjs
+      BUILD_OUTPUT: ${{ inputs.build-output }}
     steps:
       - name: Authorize scoped release
         env:
@@ -290,12 +304,12 @@ jobs:
           path: release-tools
           persist-credentials: false
       - name: Check the build output path
-        env:
-          BUILD_OUTPUT: ${{ inputs.build-output }}
         run: |
           # One plain name that the checkout lacks, not even as a symlink, so the artifact lands in
           # a new directory directly under site/ and cannot be routed over the release script.
-          if [[ ! "$BUILD_OUTPUT" =~ ^[A-Za-z0-9_-]+$ || -e "site/$BUILD_OUTPUT" || -L "site/$BUILD_OUTPUT" ]]; then
+          # Never node_modules, which the bundler would read the Worker's imports from.
+          if [[ ! "$BUILD_OUTPUT" =~ ^[A-Za-z0-9_-]+$ || "$BUILD_OUTPUT" == node_modules ||
+                -e "site/$BUILD_OUTPUT" || -L "site/$BUILD_OUTPUT" ]]; then
             echo "::error::build-output must be one directory name that is not in the repository."
             exit 1
           fi
@@ -307,6 +321,7 @@ jobs:
         with:
           node-version-file: ${{ inputs.node-version-file != '' && format('site/{0}', inputs.node-version-file) || '' }}
           node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
+          package-manager-cache: false
       - name: Authenticate as the Worker's release account
         id: release-auth
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
