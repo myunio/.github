@@ -1,18 +1,24 @@
-// Releases one Unio website to its Worker, or checks its staging hostnames.
-// website-deploy.yml's release job runs it from a checkout of this repository at the
-// workflow's own commit, with the site's fresh checkout of GITHUB_SHA as the working
-// directory and the build job's output directory downloaded into it. It runs no site code.
+// Bundles one Unio website's Worker, releases it, or checks its staging hostnames.
+// website-deploy.yml runs it from a checkout of this repository at the workflow's own
+// commit, with the site's fresh checkout of GITHUB_SHA as the working directory. It runs
+// no site code.
+//
+// No process that holds the deploy token, the Google token or the OIDC request variables
+// resolves or bundles an import: Wrangler's module rules and esbuild can read any file an
+// import names, /proc/self/environ included. So the bundle job, which holds none of them,
+// bundles the Worker ("bundle"), and the release job uploads that bundle with --no-bundle
+// ("deploy").
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 
 const ACCOUNT = "288ed9ea6daf5bd29702d1b90b49cd6b";
 const CLOUDFLARE_API = "https://api.cloudflare.com/client/v4";
 const ACCESS_ISSUER = "https://uniotechnologies.cloudflareaccess.com";
 const SECRETS_PROJECT = "opentofu-state-unio";
-const WRANGLER = "wrangler@4.164.0";
+const TOOLS = new URL(".", import.meta.url).pathname;
 const VERSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const HEX_ID = /^[0-9a-f]{32}$/;
 const AUDIENCE = /^[0-9a-f]{64}$/;
@@ -155,23 +161,59 @@ function cleanEnv() {
     !/^(CLOUDFLARE_|CLOUDFLARE$|CF_|WRANGLER_|GOOGLE_|ACTIONS_ID_TOKEN_|NPM_CONFIG_|NODE_OPTIONS$)/i.test(key)));
 }
 
-// Wrangler at its pinned version, in its own directory under the runner's temp folder,
-// with npm's user config replaced by an empty file. The site's .npmrc and node_modules
-// are never read.
+// Wrangler and its whole dependency tree from this directory's lockfile, in their own
+// directory under the runner's temp folder, with npm's user config replaced by an empty file.
+// The site's .npmrc and node_modules are never read, and no install script runs.
 function installWrangler(work) {
   const dir = join(work, "wrangler");
+  mkdirSync(dir);
+  for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(TOOLS, file), join(dir, file));
   const npmrc = join(work, "npmrc");
   writeFileSync(npmrc, "", { flag: "wx" });
-  // No install scripts: they would run on the runner that later holds the deploy token.
-  execFileSync("npm", ["install", "--prefix", dir, "--no-audit", "--no-fund", "--ignore-scripts", WRANGLER], {
-    cwd: work,
+  execFileSync("npm", ["ci", "--no-audit", "--no-fund", "--ignore-scripts"], {
+    cwd: dir,
     env: { ...cleanEnv(), NPM_CONFIG_USERCONFIG: npmrc },
     stdio: "inherit",
   });
   return join(dir, "node_modules", ".bin", "wrangler");
 }
 
+// The bundle job's output, and the only module the release uploads.
+const bundleDir = join(env.RUNNER_TEMP, "worker-bundle");
+const BUNDLE_MODULE = "index.js";
+
+// Bundling in a job that holds no secret. The child gets only PATH and an empty home, and
+// the config carries only what bundling needs. Wrangler writes each import a module rule
+// matches (a Text or Data file, say) as a module beside index.js. Any such module is
+// refused: these Workers are one bundled file.
+function bundle() {
+  assert.ok(!existsSync(bundleDir), "The bundle directory already exists.");
+  const work = mkdtempSync(join(env.RUNNER_TEMP, "site-bundle-"));
+  const wranglerBin = installWrangler(work);
+  const home = join(work, "home");
+  mkdirSync(home);
+  const dotenv = join(work, "bundle.env");
+  writeFileSync(dotenv, "", { flag: "wx" });
+  const { assets, kv_namespaces, ...code } = config;
+  const configPath = join(work, "bundle.json");
+  writeFileSync(configPath, JSON.stringify({ ...code, main: join(process.cwd(), config.main) }), { flag: "wx" });
+  const out = join(work, "out");
+  execFileSync(wranglerBin, ["deploy", "--dry-run", "--outdir", out, "--config", configPath, "--env-file", dotenv], {
+    env: { PATH: env.PATH, HOME: home, WRANGLER_SEND_METRICS: "false" },
+    stdio: "inherit",
+  });
+  const files = readdirSync(out).sort();
+  const extra = files.filter((file) => ![BUNDLE_MODULE, `${BUNDLE_MODULE}.map`, "README.md"].includes(file));
+  assert.ok(files.includes(BUNDLE_MODULE), "Wrangler wrote no index.js.");
+  assert.deepEqual(extra, [], `The Worker bundles extra modules: ${extra.join(", ")}.`);
+  mkdirSync(bundleDir);
+  copyFileSync(join(out, BUNDLE_MODULE), join(bundleDir, BUNDLE_MODULE));
+  console.log(`Bundled ${workerName} into ${BUNDLE_MODULE}.`);
+}
+
 async function release() {
+  // Exactly the one module the bundle job made, uploaded as it is.
+  assert.deepEqual(readdirSync(bundleDir), [BUNDLE_MODULE], "The bundle must be exactly index.js.");
   const work = mkdtempSync(join(env.RUNNER_TEMP, "site-release-"));
   const wranglerBin = installWrangler(work);
   const token = await deployToken();
@@ -191,7 +233,7 @@ async function release() {
   await checkPublicUrlsOff(token);
   const before = await deployment(token);
   const configPath = `.wrangler-release-${env.GITHUB_RUN_ID}.json`;
-  writeFileSync(configPath, JSON.stringify(config), { flag: "wx" });
+  writeFileSync(configPath, JSON.stringify({ ...config, main: join(bundleDir, BUNDLE_MODULE) }), { flag: "wx" });
   // A new form-limit key on every release, kept nowhere else. Secrets left out of this
   // file carry over from the previous version.
   const formLimitKey = randomBytes(32).toString("hex");
@@ -200,7 +242,7 @@ async function release() {
   const output = join(work, "output.ndjson");
   try {
     writeFileSync(secrets, JSON.stringify({ FORM_LIMIT_KEY: formLimitKey }), { flag: "wx", mode: 0o600 });
-    wrangler(["versions", "upload", "--config", configPath, "--secrets-file", secrets, "--message", env.GITHUB_SHA], output);
+    wrangler(["versions", "upload", "--no-bundle", "--config", configPath, "--secrets-file", secrets, "--message", env.GITHUB_SHA], output);
   } finally {
     rmSync(secrets, { force: true });
   }
@@ -242,6 +284,8 @@ async function verifyStaging() {
 if (env.RELEASE_OPERATION === "smoke") {
   assert.ok(stage === "staging" && verifyHostname, "Staging hostname verification is disabled.");
   await verifyStaging();
+} else if (env.RELEASE_OPERATION === "bundle") {
+  bundle();
 } else {
   assert.equal(env.RELEASE_OPERATION, "deploy");
   await release();

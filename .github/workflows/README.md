@@ -50,20 +50,27 @@ in GitHub. The design is in unio-infra's
 
 - The **build** job checks out the site, runs its install and build command with no `id-token`
   permission, and uploads only `build-output` (default `dist`).
+- The **bundle** job, also with no `id-token` and no secrets, checks out `GITHUB_SHA` again and
+  bundles the Worker with Wrangler. Bundling can read any file an import names, even
+  `/proc/self/environ`, so it runs only where nothing secret exists. The child process gets only
+  `PATH` and an empty home. A bundle with any module beside `index.js` is refused.
 - The **release** job checks out `GITHUB_SHA` again into `site/`, and this repository at the
-  workflow's own commit (`job.workflow_sha`) into `release-tools/`. It downloads the build output
-  into a new top-level directory of `site/`, refusing a name the checkout already has, even as a symlink. It refuses an empty `job.workflow_sha`. It then runs
+  workflow's own commit (`job.workflow_sha`), refusing an empty SHA, into `release-tools/`. It
+  downloads the bundle into `RUNNER_TEMP`. It downloads the build output into a new top-level
+  directory of `site/`, refusing a name the checkout already has, even as a symlink. It then runs
   `.github/release/site-release.mjs`, which:
   - checks the Wrangler config: only the keys these sites use (no module rules, blobs, aliases,
     other Workers' bindings, tail consumers or Logpush), the caller's Worker and account,
     `workers_dev`, `preview_urls` and every `observability` setting off, assets exactly
     `./<build-output>`, and `main` a reviewed file outside it. It refuses committed symlinks;
-  - installs Wrangler 4.164.0 under `RUNNER_TEMP` with an empty npm user config and no install
-    scripts;
+  - installs Wrangler 4.164.0 and its whole dependency tree with `npm ci` from
+    `.github/release/package-lock.json`, under `RUNNER_TEMP`, with an empty npm user config and no
+    install scripts;
   - reads the Worker's deploy token, `<worker>-deploy-token` in `opentofu-state-unio`, through
     Google workload identity as `<worker>@opentofu-state-unio.iam.gserviceaccount.com` (provider
     `<worker>` in pool `github-tofu`);
-  - uploads one version with `wrangler versions upload --secrets-file`, which sets a new
+  - uploads one version with `wrangler versions upload --no-bundle --secrets-file`: the bundle job's
+    `index.js` as it is, so the process holding the token resolves no import. It sets a new
     `FORM_LIMIT_KEY`, checks its `FORM_LIMITS` binding, and deploys that version at 100%.
 - Google gives the token only to the site's own staging or release workflow on main, run inside
   this workflow on main. Google cannot tell one job from another, so only the release job may ask
