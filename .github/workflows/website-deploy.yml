@@ -228,6 +228,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+    outputs:
+      sha256: ${{ steps.bundle.outputs.sha256 }}
+      artifact-id: ${{ steps.upload-bundle.outputs.artifact-id }}
     env:
       RELEASE_STAGE: ${{ inputs.environment }}
       EXPECTED_WORKER: ${{ inputs.worker-name }}
@@ -262,11 +265,13 @@ jobs:
           node-version: ${{ inputs.node-version-file == '' && inputs.node-version || '' }}
           package-manager-cache: false
       - name: Bundle the Worker
+        id: bundle
         working-directory: site
         env:
           RELEASE_OPERATION: bundle
         run: node "$RELEASE_SCRIPT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: upload-bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: worker-bundle
           path: ${{ runner.temp }}/worker-bundle
@@ -373,9 +378,11 @@ jobs:
         with:
           name: site-build
           path: site/${{ inputs.build-output }}
+      # By the ID the bundle job reported, not by name, which another job could reuse.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: worker-bundle
+          artifact-ids: ${{ needs.bundle.outputs.artifact-id }}
+          merge-multiple: true
           path: ${{ runner.temp }}/worker-bundle
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -396,6 +403,7 @@ jobs:
         working-directory: site
         env:
           RELEASE_OPERATION: deploy
+          BUNDLE_SHA256: ${{ needs.bundle.outputs.sha256 }}
           GOOGLE_TOKEN: ${{ steps.release-auth.outputs.access_token }}
         run: node "$RELEASE_SCRIPT"
       - name: Verify staging Access and assets

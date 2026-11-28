@@ -53,7 +53,9 @@ in GitHub. The design is in unio-infra's
 - The **bundle** job, also with no `id-token` and no secrets, checks out `GITHUB_SHA` again and
   bundles the Worker with Wrangler. Bundling can read any file an import names, even
   `/proc/self/environ`, so it runs only where nothing secret exists. The child process gets only
-  `PATH` and an empty home. A bundle with any module beside `index.js` is refused.
+  `PATH` and an empty home. A bundle with any module beside `index.js` is refused. The job passes
+  `index.js`'s sha256 and the artifact's ID as job outputs; the release job downloads by that ID
+  and refuses a bundle with any other hash.
 - The **release** job checks out `GITHUB_SHA` again into `site/`, and this repository at the
   workflow's own commit (`job.workflow_sha`), refusing an empty SHA, into `release-tools/`. It
   downloads the bundle into `RUNNER_TEMP`. It downloads the build output into a new top-level

@@ -10,7 +10,7 @@
 // ("deploy").
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, normalize } from "node:path";
 
@@ -181,6 +181,7 @@ function installWrangler(work) {
 // The bundle job's output, and the only module the release uploads.
 const bundleDir = join(env.RUNNER_TEMP, "worker-bundle");
 const BUNDLE_MODULE = "index.js";
+const bundleHash = () => createHash("sha256").update(readFileSync(join(bundleDir, BUNDLE_MODULE))).digest("hex");
 
 // Bundling in a job that holds no secret. The child gets only PATH and an empty home, and
 // the config carries only what bundling needs. Wrangler writes each import a module rule
@@ -208,12 +209,18 @@ function bundle() {
   assert.deepEqual(extra, [], `The Worker bundles extra modules: ${extra.join(", ")}.`);
   mkdirSync(bundleDir);
   copyFileSync(join(out, BUNDLE_MODULE), join(bundleDir, BUNDLE_MODULE));
-  console.log(`Bundled ${workerName} into ${BUNDLE_MODULE}.`);
+  const sha256 = bundleHash();
+  appendFileSync(env.GITHUB_OUTPUT, `sha256=${sha256}\n`);
+  console.log(`Bundled ${workerName} into ${BUNDLE_MODULE}, sha256 ${sha256}.`);
 }
 
 async function release() {
   // Exactly the one module the bundle job made, uploaded as it is.
   assert.deepEqual(readdirSync(bundleDir), [BUNDLE_MODULE], "The bundle must be exactly index.js.");
+  // The bundle job's hash, passed as a job output that no other job can set, so a build job
+  // that replaced the artifact is caught.
+  assert.ok(/^[0-9a-f]{64}$/.test(env.BUNDLE_SHA256 ?? ""), "The bundle job's hash is missing.");
+  assert.equal(bundleHash(), env.BUNDLE_SHA256, "The bundle is not the one the bundle job made.");
   const work = mkdtempSync(join(env.RUNNER_TEMP, "site-release-"));
   const wranglerBin = installWrangler(work);
   const token = await deployToken();
