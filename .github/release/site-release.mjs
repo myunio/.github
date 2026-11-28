@@ -4,10 +4,12 @@
 // no site code.
 //
 // No process that holds the deploy token, the Google token or the OIDC request variables
-// resolves or bundles an import: Wrangler's module rules and esbuild can read any file an
-// import names, /proc/self/environ included. So the bundle job, which holds none of them,
-// bundles the Worker ("bundle"), and the release job uploads that bundle with --no-bundle
-// ("deploy").
+// resolves or bundles an import, or reads a site file other than the assets: Wrangler's module
+// rules and esbuild can read any file an import, tsconfig.json or package.json names,
+// /proc/self/environ included. So the bundle job, which holds none of them, bundles the Worker
+// ("bundle"), and the release job uploads that bundle with --no-bundle from a folder outside the
+// site ("deploy"). The bundle job's empty environment is what protects it: the module check
+// below cannot catch an import that esbuild inlines, such as one marked with { type: "text" }.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -186,7 +188,8 @@ const bundleHash = () => createHash("sha256").update(readFileSync(join(bundleDir
 // Bundling in a job that holds no secret. The child gets only PATH and an empty home, and
 // the config carries only what bundling needs. Wrangler writes each import a module rule
 // matches (a Text or Data file, say) as a module beside index.js. Any such module is
-// refused: these Workers are one bundled file.
+// refused: these Workers are one bundled file. No site dependency is installed, so a Worker
+// that imports an npm package cannot release.
 function bundle() {
   assert.ok(!existsSync(bundleDir), "The bundle directory already exists.");
   const work = mkdtempSync(join(env.RUNNER_TEMP, "site-bundle-"));
@@ -234,13 +237,22 @@ async function release() {
     childEnv.CLOUDFLARE_API_BASE_URL = CLOUDFLARE_API;
     childEnv.WRANGLER_SEND_METRICS = "false";
     if (outputFile) childEnv.WRANGLER_OUTPUT_FILE_PATH = outputFile;
-    execFileSync(wranglerBin, [...args, "--env-file", dotenv], { env: childEnv, stdio: "inherit" });
+    // Run from the work folder, which also holds the config: Wrangler hands esbuild the config's
+    // folder as its working directory even with --no-bundle, and esbuild would read the site's
+    // tsconfig.json and package.json there.
+    execFileSync(wranglerBin, [...args, "--env-file", dotenv], { cwd: work, env: childEnv, stdio: "inherit" });
   }
 
   await checkPublicUrlsOff(token);
   const before = await deployment(token);
-  const configPath = `.wrangler-release-${env.GITHUB_RUN_ID}.json`;
-  writeFileSync(configPath, JSON.stringify({ ...config, main: join(bundleDir, BUNDLE_MODULE) }), { flag: "wx" });
+  // The config lives outside the site checkout, so no site file sits in Wrangler's project folder.
+  // It names the bundle and the build output by absolute path.
+  const configPath = join(work, "release.json");
+  writeFileSync(configPath, JSON.stringify({
+    ...config,
+    main: join(bundleDir, BUNDLE_MODULE),
+    assets: { ...config.assets, directory: join(process.cwd(), buildOutput) },
+  }), { flag: "wx" });
   // A new form-limit key on every release, kept nowhere else. Secrets left out of this
   // file carry over from the previous version.
   const formLimitKey = randomBytes(32).toString("hex");

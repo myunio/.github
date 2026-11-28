@@ -52,8 +52,11 @@ in GitHub. The design is in unio-infra's
   permission, and uploads only `build-output` (default `dist`).
 - The **bundle** job, also with no `id-token` and no secrets, checks out `GITHUB_SHA` again and
   bundles the Worker with Wrangler. Bundling can read any file an import names, even
-  `/proc/self/environ`, so it runs only where nothing secret exists. The child process gets only
-  `PATH` and an empty home. A bundle with any module beside `index.js` is refused. The job passes
+  `/proc/self/environ`, so it runs only where nothing secret exists. That empty environment is the
+  protection: the child process gets only `PATH` and an empty home. A bundle with any module
+  beside `index.js` is refused, but that check is a backstop, since esbuild inlines some imports
+  (`with { type: "text" }`) into `index.js` itself. The job installs no site dependencies, so a
+  Worker that imports npm packages cannot release. The job passes
   `index.js`'s sha256 and the artifact's ID as job outputs; the release job downloads by that ID
   and refuses a bundle with any other hash.
 - The **release** job checks out `GITHUB_SHA` again into `site/`, and this repository at the
@@ -72,7 +75,9 @@ in GitHub. The design is in unio-infra's
     Google workload identity as `<worker>@opentofu-state-unio.iam.gserviceaccount.com` (provider
     `<worker>` in pool `github-tofu`);
   - uploads one version with `wrangler versions upload --no-bundle --secrets-file`: the bundle job's
-    `index.js` as it is, so the process holding the token resolves no import. It sets a new
+    `index.js` as it is, so the process holding the token resolves no import. Wrangler runs from a
+    work folder under `RUNNER_TEMP` that holds its config, with the assets named by absolute path,
+    so neither it nor esbuild reads the site's `tsconfig.json` or `package.json`. It sets a new
     `FORM_LIMIT_KEY`, checks its `FORM_LIMITS` binding, and deploys that version at 100%.
 - Google gives the token only to the site's own staging or release workflow on main, run inside
   this workflow on main. Google cannot tell one job from another, so only the release job may ask
