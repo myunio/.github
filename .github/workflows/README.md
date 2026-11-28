@@ -52,7 +52,7 @@ in GitHub. The design is in unio-infra's
   permission, and uploads only `build-output` (default `dist`).
 - The **release** job checks out `GITHUB_SHA` again into `site/`, and this repository at the
   workflow's own commit (`job.workflow_sha`) into `release-tools/`. It downloads the build output
-  into `site/`, refusing a directory the checkout already has. It then runs
+  into a new top-level directory of `site/`, refusing a name the checkout already has, even as a symlink. It refuses an empty `job.workflow_sha`. It then runs
   `.github/release/site-release.mjs`, which:
   - checks the Wrangler config: the caller's Worker and account, `workers_dev`, `preview_urls`
     and every `observability` setting off, no `build`, `routes` or KV namespaces;
