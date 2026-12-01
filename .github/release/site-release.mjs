@@ -325,6 +325,11 @@ async function release() {
   const kv = (uploaded.resources?.bindings ?? []).filter(({ type, name }) => type === "kv_namespace" && name === "FORM_LIMITS");
   assert.equal(kv.length, 1);
   assert.equal(kv[0].namespace_id, target.kvId, "Uploaded version has the wrong FORM_LIMITS namespace.");
+  // Every secret this release set must be on the version before it serves: a form missing
+  // one refuses every send.
+  const secretNames = new Set((uploaded.resources?.bindings ?? []).filter(({ type }) => type === "secret_text").map(({ name }) => name));
+  const missing = Object.keys(bindings).filter((name) => !secretNames.has(name));
+  assert.deepEqual(missing, [], `Uploaded version lacks secrets: ${missing.join(", ")}.`);
   assert.deepEqual(await deployment(token), before, "The active deployment changed during upload.");
   wrangler(["versions", "deploy", `${version}@100%`, "--config", configPath, "--yes"]);
   const active = await deployment(token);
