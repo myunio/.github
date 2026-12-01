@@ -127,10 +127,10 @@ async function request(url, token) {
 }
 
 // The Worker's release account reads the secrets granted to its environment.
-async function releaseSecret(suffix) {
+async function releaseSecret(suffix, version = "latest") {
   assert.ok(env.GOOGLE_TOKEN, "Google release credentials are missing.");
   const name = `${workerName}-${suffix}`;
-  const path = `projects/${SECRETS_PROJECT}/secrets/${name}/versions/latest`;
+  const path = `projects/${SECRETS_PROJECT}/secrets/${name}/versions/${version}`;
   const result = await request(`https://secretmanager.googleapis.com/v1/${path}:access`, env.GOOGLE_TOKEN);
   const value = Buffer.from(result.payload?.data ?? "", "base64").toString("utf8").trim();
   assert.ok(value, `Secret Manager returned an empty value for ${name}.`);
@@ -159,10 +159,11 @@ async function workerSecrets() {
   assert.ok(typeof lead?.value === "string" && lead.value.trim(), "Outport lead token is empty.");
   secrets.OUTPORT_TOKEN = mask(lead.value);
   if (stage === "staging") {
-    const clientId = await releaseSecret("outport-access-client-id");
     const pair = parseSecret(await releaseSecret("outport-access-client-secret"), "outport-access-client-secret");
-    assert.ok(pair?.client_id === clientId && typeof pair.client_secret === "string" && pair.client_secret.trim(),
-      "The staging Outport Access versions do not match. Complete publication first.");
+    assert.ok(typeof pair?.client_id_version === "string" && /^[1-9][0-9]*$/.test(pair.client_id_version)
+      && typeof pair.client_secret === "string" && pair.client_secret.trim(),
+      "The staging Outport Access pair is incomplete. Complete publication first.");
+    const clientId = await releaseSecret("outport-access-client-id", pair.client_id_version);
     secrets.CF_ACCESS_CLIENT_ID = mask(clientId);
     secrets.CF_ACCESS_CLIENT_SECRET = mask(pair.client_secret);
   }
