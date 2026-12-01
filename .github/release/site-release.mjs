@@ -34,7 +34,7 @@ const ALLOWED_KEYS = {
   top: ["name", "compatibility_date", "account_id", "main", "assets", "vars", "observability", "workers_dev", "preview_urls", "env"],
   env: ["staging"],
   staging: ["name", "vars", "assets", "workers_dev", "preview_urls"],
-  assets: ["directory", "binding", "html_handling", "run_worker_first"],
+  assets: ["directory", "binding", "html_handling", "not_found_handling", "run_worker_first"],
   observability: ["enabled"],
 };
 function onlyKeys(object, kind) {
@@ -44,16 +44,19 @@ function onlyKeys(object, kind) {
 }
 // Staging URLs live here, not in the site repository, so a site cannot point the
 // production gate's smoke check at another host behind Access. The first is the release URL.
+// A site with turnstile gets its Worker's Turnstile secret as TURNSTILE_SECRET.
 const SITES = {
   "myunio/ultraoffice": {
     name: "ultraoffice",
     production: "https://ultraoffice.io",
     staging: ["https://ultraoffice.dev", "https://www.ultraoffice.dev"],
+    turnstile: false,
   },
   "myunio/unio-software": {
     name: "unio-software",
     production: "https://unio.software",
     staging: ["https://staging.unio.software"],
+    turnstile: true,
   },
 };
 
@@ -173,10 +176,8 @@ async function outportLeadToken() {
 
 async function workerSecrets() {
   const secrets = { FORM_LIMIT_KEY: mask(randomBytes(32).toString("hex")) };
-  // Unio Software gets its own lead secrets when its form moves to scoped releases.
-  if (site.name !== "ultraoffice") return secrets;
-
   secrets.OUTPORT_TOKEN = mask(await outportLeadToken());
+  if (site.turnstile) secrets.TURNSTILE_SECRET = mask(await releaseSecret("turnstile-secret"));
   if (stage === "staging") {
     const pair = parseSecret(await releaseSecret("outport-access-client-secret"), "outport-access-client-secret");
     assert.ok(typeof pair?.client_id_version === "string" && SECRET_VERSION.test(pair.client_id_version)
