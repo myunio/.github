@@ -10,9 +10,10 @@
 # release job checks out GITHUB_SHA again, takes only that output from the build, and runs
 # .github/release/site-release.mjs from this repository at the workflow's own commit. That job
 # signs in to Google through workload identity as the Worker's service account and reads the
-# Worker's deploy token from Secret Manager. UltraOffice's release also reads its Outport lead
-# token and, on staging, the Access pair for staging Outport. Google admits only the site's own release workflow
-# on main, inside this workflow on main, and for production only Steve's first attempt.
+# Worker's deploy token from Secret Manager. It also reads the Worker's Outport lead token, on
+# staging the Access pair for staging Outport, and for Unio Software its Turnstile secret.
+# Google admits only the site's own release workflow on main, inside this workflow on main,
+# and for production only Steve's first attempt.
 #
 # Before it deploys, "Check deploy target" resolves the Worker name and account id the way
 # wrangler will, and stops unless they are the ones the caller named.
@@ -330,10 +331,7 @@ jobs:
             echo '::error::The reviewed commit is no longer the tip of main.'
             exit 1
           fi
-          staging_upload_step='Upload, activate and verify the scoped Worker version'
-          if [[ "$GITHUB_REPOSITORY" == myunio/ultraoffice ]]; then
-            staging_upload_step='Upload, activate and verify the scoped Worker version with Outport credentials'
-          fi
+          staging_upload_step='Upload, activate and verify the scoped Worker version with Outport credentials'
           runs=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-staging.yml/runs" \
             -f branch=main -f event=push -f status=success -f head_sha="$GITHUB_SHA" -f per_page=100 \
             --jq '.workflow_runs[].id')
@@ -403,7 +401,7 @@ jobs:
           token_format: access_token
           create_credentials_file: false
           export_environment_variables: false
-      - name: ${{ github.repository == 'myunio/ultraoffice' && 'Upload, activate and verify the scoped Worker version with Outport credentials' || 'Upload, activate and verify the scoped Worker version' }}
+      - name: Upload, activate and verify the scoped Worker version with Outport credentials
         id: scoped-deploy
         working-directory: site
         env:
