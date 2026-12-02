@@ -24,6 +24,9 @@ const TOOLS = new URL(".", import.meta.url).pathname;
 const VERSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const HEX_ID = /^[0-9a-f]{32}$/;
 const AUDIENCE = /^[0-9a-f]{64}$/;
+const SECRET_VERSION = /^[1-9][0-9]*$/;
+const OUTPORT_EXPIRY = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 // Wrangler holds the deploy token while it reads every file the config names, so the config may
 // use only the keys these sites need. Module rules, blobs, aliases, extra modules, bindings to
 // other Workers, tail consumers and Logpush are all refused. A new key needs a review here.
@@ -126,16 +129,64 @@ async function request(url, token) {
   return response.json();
 }
 
-// The Worker's deploy token, read through workload identity. Google gives it only to this
-// Worker's release workflow on main and, for production, to Steve's first attempt.
-async function deployToken() {
+async function secretManager(path) {
   assert.ok(env.GOOGLE_TOKEN, "Google release credentials are missing.");
-  const secret = `projects/${SECRETS_PROJECT}/secrets/${workerName}-deploy-token/versions/latest`;
-  const result = await request(`https://secretmanager.googleapis.com/v1/${secret}:access`, env.GOOGLE_TOKEN);
-  assert.ok(result.payload?.data, "Secret Manager returned an empty deploy token.");
-  const token = Buffer.from(result.payload.data, "base64").toString("utf8").trim();
-  console.log(`::add-mask::${token}`);
-  return token;
+  const url = `https://secretmanager.googleapis.com/v1/projects/${SECRETS_PROJECT}/secrets/${workerName}-${path}`;
+  return request(url, env.GOOGLE_TOKEN);
+}
+
+// The Worker's release account reads the secrets granted to its environment.
+async function releaseSecret(suffix, version = "latest") {
+  const result = await secretManager(`${suffix}/versions/${version}:access`);
+  const value = Buffer.from(result.payload?.data ?? "", "base64").toString("utf8").trim();
+  assert.ok(value, `Secret Manager returned an empty value for ${workerName}-${suffix}.`);
+  return value;
+}
+
+function mask(value) {
+  console.log(`::add-mask::${value.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}`);
+  return value;
+}
+
+function parseSecret(value, name) {
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new Error(`Secret Manager returned invalid data for ${name}.`);
+  }
+}
+
+async function outportLeadToken() {
+  const metadata = await secretManager("outport-lead-token");
+  const version = metadata.annotations?.["outport-lead-version"];
+  const expiry = metadata.annotations?.["outport-lead-expires-at"];
+  assert.ok(typeof version === "string" && SECRET_VERSION.test(version), "No Outport lead token version is selected.");
+  assert.ok(typeof expiry === "string" && OUTPORT_EXPIRY.test(expiry), "Outport lead token expiry is missing or invalid.");
+  const expiresAt = Date.parse(expiry);
+  assert.ok(Number.isFinite(expiresAt) && new Date(expiresAt).toISOString() === expiry.replace("Z", ".000Z"),
+    "Outport lead token expiry is invalid.");
+  assert.ok(expiresAt > Date.now() + FOURTEEN_DAYS_MS, "Outport lead token is expired or expires within 14 days.");
+  const lead = parseSecret(await releaseSecret("outport-lead-token", version), "outport-lead-token");
+  assert.ok(typeof lead?.value === "string" && lead.value.trim(), "Outport lead token is empty.");
+  return lead.value;
+}
+
+async function workerSecrets() {
+  const secrets = { FORM_LIMIT_KEY: mask(randomBytes(32).toString("hex")) };
+  // Unio Software gets its own lead secrets when its form moves to scoped releases.
+  if (site.name !== "ultraoffice") return secrets;
+
+  secrets.OUTPORT_TOKEN = mask(await outportLeadToken());
+  if (stage === "staging") {
+    const pair = parseSecret(await releaseSecret("outport-access-client-secret"), "outport-access-client-secret");
+    assert.ok(typeof pair?.client_id_version === "string" && SECRET_VERSION.test(pair.client_id_version)
+      && typeof pair.client_secret === "string" && pair.client_secret.trim(),
+      "The staging Outport Access pair is incomplete. Complete publication first.");
+    const clientId = await releaseSecret("outport-access-client-id", pair.client_id_version);
+    secrets.CF_ACCESS_CLIENT_ID = mask(clientId);
+    secrets.CF_ACCESS_CLIENT_SECRET = mask(pair.client_secret);
+  }
+  return secrets;
 }
 
 const script = `accounts/${ACCOUNT}/workers/scripts/${workerName}`;
@@ -224,9 +275,10 @@ async function release() {
   // that replaced the artifact is caught.
   assert.ok(/^[0-9a-f]{64}$/.test(env.BUNDLE_SHA256 ?? ""), "The bundle job's hash is missing.");
   assert.equal(bundleHash(), env.BUNDLE_SHA256, "The bundle is not the one the bundle job made.");
+  const token = mask(await releaseSecret("deploy-token"));
+  const bindings = await workerSecrets();
   const work = mkdtempSync(join(env.RUNNER_TEMP, "site-release-"));
   const wranglerBin = installWrangler(work);
-  const token = await deployToken();
   // An empty dotenv file, so Wrangler never loads the site's .env.
   const dotenv = join(work, "release.env");
   writeFileSync(dotenv, "", { flag: "wx", mode: 0o600 });
@@ -255,12 +307,10 @@ async function release() {
   }), { flag: "wx" });
   // A new form-limit key on every release, kept nowhere else. Secrets left out of this
   // file carry over from the previous version.
-  const formLimitKey = randomBytes(32).toString("hex");
-  console.log(`::add-mask::${formLimitKey}`);
   const secrets = join(work, "secrets.json");
   const output = join(work, "output.ndjson");
   try {
-    writeFileSync(secrets, JSON.stringify({ FORM_LIMIT_KEY: formLimitKey }), { flag: "wx", mode: 0o600 });
+    writeFileSync(secrets, JSON.stringify(bindings), { flag: "wx", mode: 0o600 });
     wrangler(["versions", "upload", "--no-bundle", "--config", configPath, "--secrets-file", secrets, "--message", env.GITHUB_SHA], output);
   } finally {
     rmSync(secrets, { force: true });
