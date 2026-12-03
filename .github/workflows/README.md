@@ -88,3 +88,7 @@ in GitHub. The design is in unio-infra's
   URLs are in the script's `SITES` map, so a site cannot change them.
 - Production also needs Steve to dispatch the tip of main whose staging release and staging check
   both passed.
+- Production also needs `staging.leadVerified: true` in `.github/site-release.json`. A site sets it
+  in a reviewed pull request (the file is Steve's in CODEOWNERS) only after a real contact
+  submission from staging reached staging Outport, and says where it was seen. Every release
+  refuses a missing or non-boolean value, so each site pins it before this check reaches it.

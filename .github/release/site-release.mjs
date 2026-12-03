@@ -82,8 +82,14 @@ assert.ok(HEX_ID.test(target.kvId), "Pin the live FORM_LIMITS namespace ID in .g
 assert.ok(AUDIENCE.test(settings.staging.accessAudience), "Pin the live staging Access audience.");
 assert.equal(typeof settings.staging.verifyHostname, "boolean");
 const verifyHostname = settings.staging.verifyHostname;
+// Set true by a reviewed pull request only after a real contact submission from staging reached
+// staging Outport. Missing or anything but a boolean stops every release; false stops production.
+assert.equal(typeof settings.staging.leadVerified, "boolean",
+  "Pin staging.leadVerified in .github/site-release.json (false until a real staging lead reaches Outport).");
 if (stage === "production") {
   assert.equal(verifyHostname, true, "Verify the staging hostname before releasing to production.");
+  assert.equal(settings.staging.leadVerified, true,
+    "A real staging contact submission must reach staging Outport before production: set staging.leadVerified.");
 }
 
 const source = JSON.parse(readFileSync("wrangler.jsonc", "utf8")
