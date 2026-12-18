@@ -38,6 +38,8 @@ must reach.
   and its env) and stops unless both match the caller's `worker-name` and `account-id`.
 - **Main only**: the deploy job runs only on `refs/heads/main`, and each environment's branch rule
   says the same.
+- **Who may release**: a production run of websitestrategy stops unless Steve or Clint started it.
+  A re-run counts as started by whoever clicked it.
 - **No overlap**: one deploy at a time per environment in each repo; a running deploy is never
   cancelled.
 - Actions are pinned to commit SHAs.

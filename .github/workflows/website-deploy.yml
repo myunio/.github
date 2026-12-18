@@ -107,6 +107,22 @@ jobs:
             echo "::error::$EXPECTED_WORKER releases only with scoped-site-release: true."
             exit 1
           fi
+      - name: Check who may release
+        if: inputs.environment == 'production'
+        env:
+          EXPECTED_WORKER: ${{ inputs.worker-name }}
+          # Whoever started this attempt, so a re-run counts as its own release.
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          # More people merge to this site's staging than release it (Steve, 2026-12-18). GitHub's
+          # required reviewers on an environment need an Enterprise plan for a private repo, so the
+          # check is here.
+          [[ "$EXPECTED_WORKER" == ws-marketing-site-production ]] || exit 0
+          case "$TRIGGERING_ACTOR" in
+            steveclarke|ClintCurtis77) ;;
+            *) echo "::error::Only Steve or Clint can release $EXPECTED_WORKER to production. Ask one of them to run it."
+               exit 1 ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
